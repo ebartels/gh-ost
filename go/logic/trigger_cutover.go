@@ -36,7 +36,8 @@ type triggerCutOverMarker struct {
 }
 
 type triggerCutOverState struct {
-	recording int64
+	recording        int64
+	triggersMayExist int64
 
 	mu        sync.Mutex
 	expected  string
@@ -198,9 +199,7 @@ func (mgtr *Migrator) cutOverTrigger() (err error) {
 			return
 		}
 		// Drop triggers before resuming binlog apply, so no write goes unrecorded in between.
-		if dropErr := mgtr.retryOperation(mgtr.applier.DropCutOverTriggers); dropErr != nil {
-			mgtr.migrationContext.Log.Errorf("failed to drop cut-over triggers after failed attempt: %+v", dropErr)
-		}
+		mgtr.dropCutOverTriggersIgnoringAbort()
 		mgtr.triggerCutOver.stopRecording()
 	}()
 
@@ -211,6 +210,7 @@ func (mgtr *Migrator) cutOverTrigger() (err error) {
 		return err
 	}
 	mgtr.migrationContext.LockTablesStartTime = time.Now()
+	atomic.StoreInt64(&mgtr.triggerCutOver.triggersMayExist, 1)
 	if err := mgtr.retryOperation(mgtr.applier.CreateCutOverTriggers); err != nil {
 		return err
 	}
@@ -226,15 +226,33 @@ func (mgtr *Migrator) cutOverTrigger() (err error) {
 	}
 	swapped = true
 	mgtr.triggerCutOver.clear()
-	if err := mgtr.retryOperation(mgtr.applier.DropCutOverTriggers); err != nil {
-		// Tables are already swapped; the triggers now sit on the old table and must not fail the cut-over.
-		mgtr.migrationContext.Log.Errorf("failed to drop cut-over triggers on %s: %+v; drop them manually", sql.EscapeName(mgtr.migrationContext.GetOldTableName()), err)
-	}
+	// Tables are already swapped; the triggers now sit on the old table and must not fail the cut-over.
+	mgtr.dropCutOverTriggersIgnoringAbort()
 
 	triggersAndRename := mgtr.migrationContext.RenameTablesEndTime.Sub(mgtr.migrationContext.LockTablesStartTime)
 	renameOnly := mgtr.migrationContext.RenameTablesEndTime.Sub(mgtr.migrationContext.RenameTablesStartTime)
 	mgtr.migrationContext.Log.Infof("Triggers & rename duration: %s (rename only: %s); re-copied %d rows", triggersAndRename, renameOnly, len(marker.keys))
 	return nil
+}
+
+// dropCutOverTriggersIgnoringAbort also runs during abort/teardown, unlike retryOperation.
+func (mgtr *Migrator) dropCutOverTriggersIgnoringAbort() {
+	if mgtr.triggerCutOver == nil || atomic.LoadInt64(&mgtr.triggerCutOver.triggersMayExist) == 0 || mgtr.applier == nil {
+		return
+	}
+	var err error
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			RetrySleepFn(time.Second)
+		}
+		if err = mgtr.applier.DropCutOverTriggers(); err == nil {
+			atomic.StoreInt64(&mgtr.triggerCutOver.triggersMayExist, 0)
+			mgtr.migrationContext.Log.Infof("Dropped cut-over triggers %s_{del,ins,upd}", mgtr.applier.cutOverTriggerNamePrefix())
+			return
+		}
+	}
+	mgtr.migrationContext.Log.Errorf("FAILED to drop cut-over triggers %s_{del,ins,upd} on %s: %+v; drop them manually",
+		mgtr.applier.cutOverTriggerNamePrefix(), sql.EscapeName(mgtr.migrationContext.DatabaseName), err)
 }
 
 var nonWordRegexp = regexp.MustCompile(`\W`)

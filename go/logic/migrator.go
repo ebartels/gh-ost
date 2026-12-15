@@ -2060,6 +2060,7 @@ func (mgtr *Migrator) teardown() {
 		mgtr.inspector.Teardown()
 	}
 
+	mgtr.dropCutOverTriggersIgnoringAbort()
 	if mgtr.applier != nil {
 		mgtr.migrationContext.Log.Infof("Tearing down applier")
 		mgtr.applier.Teardown()
