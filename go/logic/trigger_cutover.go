@@ -25,6 +25,9 @@ import (
 
 // Trigger cut-over for Galera/PXC, where LOCK TABLES is node-local. Keys recorded between the
 // two markers are kept across failed attempts and only discarded after a successful swap.
+// triggerCutOverAfterTriggersHook is a test seam; nil in production.
+var triggerCutOverAfterTriggersHook func() error
+
 const (
 	StopWriteEvents                ChangelogState = "StopWriteEvents"
 	AllEventsUpToTriggersProcessed ChangelogState = "AllEventsUpToTriggersProcessed"
@@ -218,6 +221,11 @@ func (mgtr *Migrator) cutOverTrigger() (err error) {
 	if err != nil {
 		return err
 	}
+	if triggerCutOverAfterTriggersHook != nil {
+		if err := triggerCutOverAfterTriggersHook(); err != nil {
+			return err
+		}
+	}
 	if err := mgtr.retryOperation(func() error { return mgtr.applier.CopyCutOverKeys(marker.keys) }); err != nil {
 		return err
 	}
@@ -280,6 +288,7 @@ func (apl *Applier) buildCutOverTriggers() (*sql.CutOverTriggers, error) {
 }
 
 // execWithDMLSession runs statements on one connection with the same session settings as binlog DML apply.
+// DDL (inTx=false) also gets lock_wait_timeout, so a metadata lock wait cannot queue app writes for long.
 func (apl *Applier) execWithDMLSession(inTx bool, statements func(exec func(query string, args ...interface{}) error) error) error {
 	ctx := context.Background()
 	conn, err := apl.db.Conn(ctx)
@@ -288,6 +297,9 @@ func (apl *Applier) execWithDMLSession(inTx bool, statements func(exec func(quer
 	}
 	defer conn.Close()
 	sessionQuery := fmt.Sprintf("SET /* gh-ost */ SESSION time_zone = '+00:00', %s", apl.generateSqlModeQuery())
+	if !inTx {
+		sessionQuery = fmt.Sprintf("%s, lock_wait_timeout = %d", sessionQuery, apl.migrationContext.CutOverLockTimeoutSeconds)
+	}
 	if _, err := conn.ExecContext(ctx, sessionQuery); err != nil {
 		return err
 	}
@@ -332,13 +344,14 @@ func (apl *Applier) CreateCutOverTriggers() error {
 // DropCutOverTriggers drops the cut-over triggers if they exist.
 func (apl *Applier) DropCutOverTriggers() error {
 	prefix := apl.cutOverTriggerNamePrefix()
-	for _, suffix := range []string{"_del", "_ins", "_upd"} {
-		query := fmt.Sprintf("drop /* gh-ost */ trigger if exists %s.%s", sql.EscapeName(apl.migrationContext.DatabaseName), sql.EscapeName(prefix+suffix))
-		if _, err := apl.db.Exec(query); err != nil {
-			return err
+	return apl.execWithDMLSession(false, func(exec func(string, ...interface{}) error) error {
+		for _, suffix := range []string{"_del", "_ins", "_upd"} {
+			if err := exec(fmt.Sprintf("drop /* gh-ost */ trigger if exists %s.%s", sql.EscapeName(apl.migrationContext.DatabaseName), sql.EscapeName(prefix+suffix))); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // ObtainUniqueKeyValuesOfEvent returns the unique keys a DML event touches (both old and new key when an UPDATE changes it).
@@ -407,7 +420,7 @@ func (apl *Applier) SwapTablesForTriggerCutOver() error {
 		db, sql.EscapeName(apl.migrationContext.GetGhostTableName()), db, sql.EscapeName(apl.migrationContext.OriginalTableName))
 	apl.migrationContext.Log.Infof("Swapping tables: %s", query)
 	apl.migrationContext.RenameTablesStartTime = time.Now()
-	if _, err := apl.db.Exec(query); err != nil {
+	if err := apl.execWithDMLSession(false, func(exec func(string, ...interface{}) error) error { return exec(query) }); err != nil {
 		return err
 	}
 	apl.migrationContext.RenameTablesEndTime = time.Now()

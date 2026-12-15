@@ -18,4 +18,22 @@ Also note:
 
 Internals of the atomic cut-over are discussed in [Issue #82](https://github.com/github/gh-ost/issues/82).
 
-At this time the command-line argument `--cut-over` is supported, and defaults to the atomic cut-over algorithm described above. Also supported is `--cut-over=two-step`, which uses the FB non-atomic algorithm. We recommend using the default cut-over that has been battle tested in our production environments.
+At this time the command-line argument `--cut-over` is supported, and defaults to the atomic cut-over algorithm described above. Also supported is `--cut-over=two-step`, which uses the FB non-atomic algorithm, and `--cut-over=trigger`, described below. We recommend using the default cut-over that has been battle tested in our production environments.
+
+## Trigger cut-over (Galera / Percona XtraDB Cluster)
+
+Galera does not replicate `LOCK TABLES`, so the atomic and two-step cut-overs cannot stop writes made on other cluster nodes. `--cut-over=trigger` avoids table locks and uses temporary triggers only during the cut-over:
+
+1. `gh-ost` writes a `StopWriteEvents` hint to the changelog table. Once it reads that hint back from the binary log, it stops applying binlog events to the ghost table and instead records the unique key of every row they touch.
+2. `gh-ost` creates `AFTER INSERT`, `AFTER UPDATE` and `AFTER DELETE` triggers on the original table that mirror every write into the ghost table. On Galera these DDL statements run on all nodes (TOI).
+3. `gh-ost` writes an `AllEventsUpToTriggersProcessed` hint. Every write after it is handled by the triggers.
+4. The rows recorded between the two hints are deleted from the ghost table and copied again from the original table.
+5. Both tables are swapped with a single `RENAME TABLE`, and the triggers are dropped.
+
+If an attempt fails, the triggers are dropped before binlog apply resumes, and the recorded keys are kept, so the next attempt copies those rows again. If `gh-ost` aborts, it still drops the triggers during teardown. A run that is killed (for example `kill -9`) can leave triggers named `ghost_<database>_<table>_{ins,upd,del}` on the original table; drop them before dropping the `_gho` table, or writes to the original table will fail.
+
+Notes:
+- `--cut-over=trigger` cannot be combined with `--test-on-replica`, `--migrate-on-replica`, `--revert`, `--resume`, `--checkpoint` or `--include-triggers`.
+- `--cut-over-lock-timeout-seconds` bounds the wait for each hint, and the metadata-lock wait of the trigger and `RENAME` statements.
+- Writes that conflict with the trigger DDL or the `RENAME` may fail with a deadlock / certification error (1213) and must be retried by the application, as with any online schema change tool on Galera.
+- The migration lock (`GET_LOCK`) is node-local on Galera. With `pxc_strict_mode=ENFORCING`, PXC rejects `GET_LOCK`; in trigger mode `gh-ost` then continues without the lock and relies on its existing-table checks.
