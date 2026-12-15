@@ -196,7 +196,7 @@ setup_trigger_hooks() {
 gh-ost-test-mysql-master -e "set global event_scheduler := 0" && sleep 2
 HOOK
     chmod +x $trigger_hooks_path/gh-ost-on-before-cut-over
-    # Production PXC sets log_bin_trust_function_creators=1; without it CREATE TRIGGER needs SUPER.
+    # With binlog on, CREATE TRIGGER needs SUPER unless log_bin_trust_function_creators=1.
     gh-ost-test-mysql-master -e "set global log_bin_trust_function_creators := 1"
 }
 
