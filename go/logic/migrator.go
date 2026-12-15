@@ -1646,7 +1646,8 @@ func (mgtr *Migrator) initiateApplier() error {
 	if err := mgtr.applier.StateMetadataLockInstrument(); err != nil {
 		mgtr.migrationContext.Log.Warning("unable to enable metadata lock instrument, see further error details")
 	}
-	if !mgtr.migrationContext.IsOpenMetadataLockInstruments {
+	// Only the atomic cut-over uses the metadata lock check.
+	if !mgtr.migrationContext.IsOpenMetadataLockInstruments && mgtr.migrationContext.CutOverType != base.CutOverTrigger {
 		if !mgtr.migrationContext.SkipMetadataLockCheck {
 			return mgtr.migrationContext.Log.Errorf("bailing out because metadata lock instrument not enabled. Use --skip-metadata-lock-check if you wish to proceed without. See https://github.com/github/gh-ost/pull/1536 for details")
 		}
