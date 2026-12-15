@@ -34,8 +34,12 @@ test_timeout=120
 test_failure_log_tail_lines=50
 
 OPTIND=1
-while getopts "b:s:dtg" OPTION; do
+cut_over=""
+while getopts "b:s:c:dtg" OPTION; do
     case $OPTION in
+    c)
+        cut_over="$OPTARG"
+        ;;
     b)
         ghost_binary="$OPTARG"
         ;;
@@ -183,7 +187,56 @@ start_replication() {
     done
 }
 
+# Trigger cut-over runs on the master; a before-cut-over hook stops the test's event writers.
+trigger_hooks_path=/tmp/gh-ost-test-trigger-hooks
+setup_trigger_hooks() {
+    mkdir -p $trigger_hooks_path
+    cat >$trigger_hooks_path/gh-ost-on-before-cut-over <<'HOOK'
+#!/bin/bash
+gh-ost-test-mysql-master -e "set global event_scheduler := 0" && sleep 2
+HOOK
+    chmod +x $trigger_hooks_path/gh-ost-on-before-cut-over
+    # Production PXC sets log_bin_trust_function_creators=1; without it CREATE TRIGGER needs SUPER.
+    gh-ost-test-mysql-master -e "set global log_bin_trust_function_creators := 1"
+}
+
+skip_for_trigger_cut_over() {
+    [ -f $tests_path/$test_name/test.sh ] && return 0
+    [ "$test_name" == "sysbench" ] && return 0
+    [ -f $tests_path/$test_name/extra_args ] && grep -q -E -- '--(test-on-replica|migrate-on-replica|checkpoint|resume|revert|include-triggers|cut-over)' $tests_path/$test_name/extra_args && return 0
+    return 1
+}
+
 build_ghost_command() {
+    if [ "$cut_over" == "trigger" ]; then
+        cmd="GOTRACEBACK=crash $ghost_binary \
+    --user=gh-ost \
+    --password=gh-ost \
+    --host=$master_host \
+    --port=$master_port \
+    --allow-on-master \
+    --cut-over=trigger \
+    --hooks-path=$trigger_hooks_path \
+    --database=test \
+    --table=${table_name} \
+    --storage-engine=${storage_engine} \
+    --alter='engine=${storage_engine}' \
+    --exact-rowcount \
+    --assume-rbr \
+    --initially-drop-old-table \
+    --initially-drop-ghost-table \
+    --throttle-query='select timestampdiff(second, min(last_update), now()) < ${THROTTLE_SECONDS:-2} from _${table_name}_ghc' \
+    --throttle-flag-file=$throttle_flag_file \
+    --serve-socket-file=/tmp/gh-ost.test.sock \
+    --initially-drop-socket-file \
+    --default-retries=3 \
+    --chunk-size=10 \
+    --verbose \
+    --debug \
+    --stack \
+    --execute ${extra_args[@]}"
+        return
+    fi
     # Build gh-ost command with all standard options
     # Expects: ghost_binary, replica_host, replica_port, master_host, master_port,
     #          table_name, storage_engine, throttle_flag_file, extra_args
@@ -308,6 +361,11 @@ test_single() {
             echo -n "Skipping: $test_name"
             return 0
         fi
+    fi
+
+    if [ "$cut_over" == "trigger" ] && skip_for_trigger_cut_over; then
+        echo -n "Skipping (not applicable to --cut-over=trigger): $test_name"
+        return 0
     fi
 
     echo -n "Testing: $test_name"
@@ -438,6 +496,13 @@ test_single() {
 
     execution_result=$?
     cleanup
+    if [ "$cut_over" == "trigger" ]; then
+        gh-ost-test-mysql-master -e "set global event_scheduler := 1"
+        wait_replica_caught_up
+        # After a real cut-over the old table is _del and the migrated table has the original name.
+        ghost_table_name="${table_name}"
+        table_name="_${table_name}_del"
+    fi
 
     # Check for timeout (exit code 124)
     if [ $execution_result -eq 124 ]; then
@@ -522,6 +587,8 @@ build_binary() {
 
 test_all() {
     build_binary
+    [ "$cut_over" == "trigger" ] && setup_trigger_hooks
+    local failed_tests=""
     test_dirs=$(find "$tests_path" -mindepth 1 -maxdepth 1 ! -path . -type d | grep "$test_pattern" | sort)
     # Read the test list on FD 3, not stdin: the mysql wrappers may run
     # `docker exec -i`, which attaches and drains stdin. On stdin (FD 0) the
@@ -536,6 +603,11 @@ test_all() {
             create_statement=$(gh-ost-test-mysql-replica test -t -e "show create table ${ghost_table_name} \G")
             echo "$create_statement" >>$test_logfile
             echo "+ FAIL (${test_duration}s)"
+            if [ "$cut_over" == "trigger" ]; then
+                failed_tests+=" $test_name"
+                gh-ost-test-mysql-master -e "set global event_scheduler := 1"
+                continue
+            fi
             return 1
         else
             local test_end_time=$(date +%s)
@@ -547,6 +619,10 @@ test_all() {
         # (gh-ost --test-on-replica) and start_replication restarts it at the
         # next test's start.
     done 3<<<"$test_dirs"
+    if [ -n "$failed_tests" ]; then
+        echo "FAILED (--cut-over=trigger):$failed_tests"
+        return 1
+    fi
 }
 
 verify_master_and_replica
