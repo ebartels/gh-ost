@@ -189,8 +189,16 @@ func (apl *Applier) AcquireMigrationLock(ctx context.Context) error {
 
 	var lockResult gosql.NullInt64
 	if err := conn.QueryRowContext(ctx, `select /* gh-ost */ get_lock(?, 0)`, lockName).Scan(&lockResult); err != nil {
+		var strictMode gosql.NullString
+		if isGetLockRefusalCandidate(err) {
+			_ = conn.QueryRowContext(ctx, `select /* gh-ost */ @@global.pxc_strict_mode`).Scan(&strictMode)
+		}
 		conn.Close()
 		lockDB.Close()
+		if skipMigrationLockOnPXCRefusal(err, strictMode.String, apl.migrationContext.CutOverType) {
+			apl.migrationContext.Log.Warningf("PXC refused GET_LOCK (pxc_strict_mode=ENFORCING); continuing without migration lock %s. Only the existing-table check guards against concurrent migrations", lockName)
+			return nil
+		}
 		return fmt.Errorf("failed to execute GET_LOCK for migration lock %s: %w", lockName, err)
 	}
 
@@ -220,6 +228,9 @@ func (apl *Applier) AcquireMigrationLock(ctx context.Context) error {
 	apl.migrationLockDone = make(chan struct{})
 	go apl.keepMigrationLockAlive(ctx)
 	apl.migrationContext.Log.Infof("Acquired migration lock %s", lockName)
+	if apl.migrationContext.CutOverType == base.CutOverTrigger {
+		apl.migrationContext.Log.Infof("On Galera/PXC the migration lock only applies to %s, not to other cluster nodes", apl.connectionConfig.Key.Hostname)
+	}
 	return nil
 }
 

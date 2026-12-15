@@ -41,6 +41,7 @@ type CutOver int
 const (
 	CutOverAtomic CutOver = iota
 	CutOverTwoStep
+	CutOverTrigger
 )
 
 type ThrottleReasonHint string

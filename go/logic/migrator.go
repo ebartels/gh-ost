@@ -94,6 +94,7 @@ type Migrator struct {
 	rowCopyComplete            chan error
 	allEventsUpToLockProcessed chan *lockProcessedStruct
 	lastLockProcessed          *lockProcessedStruct
+	triggerCutOver             *triggerCutOverState
 
 	rowCopyCompleteFlag int64
 	// copyRowsQueue should not be buffered; if buffered some non-damaging but
@@ -122,6 +123,7 @@ func NewMigrator(context *base.MigrationContext, appVersion string) *Migrator {
 		// to prevent both deadlock (see https://github.com/github/gh-ost/pull/1637)
 		// and OOM when MaxRetries() is extremely large.
 		allEventsUpToLockProcessed: make(chan *lockProcessedStruct, 1),
+		triggerCutOver:             newTriggerCutOverState(),
 
 		copyRowsQueue:     make(chan tableWriteFunc),
 		applyEventsQueue:  make(chan *applyEventStruct, base.MaxEventsBatchSize),
@@ -331,6 +333,8 @@ func (mgtr *Migrator) onChangelogStateEvent(dmlEntry *binlog.BinlogEntry) (err e
 			// Use helper to prevent deadlock if buffer fills and executeWriteFuncs exits
 			_ = base.SendWithContext(mgtr.migrationContext.GetContext(), mgtr.applyEventsQueue, newApplyEventStructByFunc(&applyEventFunc))
 		}()
+	case StopWriteEvents, AllEventsUpToTriggersProcessed:
+		mgtr.onTriggerCutOverChangelogState(changelogState, changelogStateString)
 	default:
 		return fmt.Errorf("unknown changelog state: %+v", changelogState)
 	}
@@ -957,6 +961,8 @@ func (mgtr *Migrator) cutOver() (err error) {
 		err = mgtr.atomicCutOver()
 	case base.CutOverTwoStep:
 		err = mgtr.cutOverTwoStep()
+	case base.CutOverTrigger:
+		err = mgtr.cutOverTrigger()
 	default:
 		return mgtr.migrationContext.Log.Fatalf("Unknown cut-over type: %d; should never get here!", mgtr.migrationContext.CutOverType)
 	}
@@ -1764,6 +1770,10 @@ func (mgtr *Migrator) onApplyEventStruct(eventStruct *applyEventStruct) error {
 	}
 	if eventStruct.dmlEvent == nil {
 		return handleNonDMLEventStruct(eventStruct)
+	}
+	if mgtr.triggerCutOver.isRecording() {
+		mgtr.recordTriggerCutOverEvent(eventStruct.dmlEvent)
+		return nil
 	}
 	if eventStruct.dmlEvent != nil {
 		dmlEvents := [](*binlog.BinlogDMLEvent){}

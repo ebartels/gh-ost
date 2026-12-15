@@ -114,7 +114,7 @@ func main() {
 	flag.BoolVar(&migrationContext.InitiallyDropOldTable, "initially-drop-old-table", false, "Drop a possibly existing OLD table (remains from a previous run?) before beginning operation. Default is to panic and abort if such table exists")
 	flag.BoolVar(&migrationContext.InitiallyDropGhostTable, "initially-drop-ghost-table", false, "Drop a possibly existing Ghost table (remains from a previous run?) before beginning operation. Default is to panic and abort if such table exists")
 	flag.BoolVar(&migrationContext.TimestampOldTable, "timestamp-old-table", false, "Use a timestamp in old table name. This makes old table names unique and non conflicting cross migrations")
-	cutOver := flag.String("cut-over", "atomic", "choose cut-over type (default|atomic, two-step)")
+	cutOver := flag.String("cut-over", "atomic", "choose cut-over type (default|atomic, two-step, trigger)")
 	flag.BoolVar(&migrationContext.ForceNamedCutOverCommand, "force-named-cut-over", false, "When true, the 'unpostpone|cut-over' interactive command must name the migrated table")
 	flag.BoolVar(&migrationContext.ForceNamedPanicCommand, "force-named-panic", false, "When true, the 'panic' interactive command must name the migrated table")
 
@@ -346,8 +346,24 @@ func main() {
 		migrationContext.CutOverType = base.CutOverAtomic
 	case "two-step":
 		migrationContext.CutOverType = base.CutOverTwoStep
+	case "trigger":
+		migrationContext.CutOverType = base.CutOverTrigger
 	default:
 		migrationContext.Log.Fatalf("Unknown cut-over: %s", *cutOver)
+	}
+	if migrationContext.CutOverType == base.CutOverTrigger {
+		if migrationContext.TestOnReplica {
+			migrationContext.Log.Fatal("--cut-over=trigger cannot be used with --test-on-replica")
+		}
+		if migrationContext.MigrateOnReplica {
+			migrationContext.Log.Fatal("--cut-over=trigger cannot be used with --migrate-on-replica")
+		}
+		if migrationContext.Revert || migrationContext.Resume || migrationContext.Checkpoint {
+			migrationContext.Log.Fatal("--cut-over=trigger cannot be used with --revert, --resume or --checkpoint")
+		}
+		if migrationContext.IncludeTriggers {
+			migrationContext.Log.Fatal("--cut-over=trigger cannot be used with --include-triggers")
+		}
 	}
 	if err := migrationContext.ReadConfigFile(); err != nil {
 		migrationContext.Log.Fatale(err)
